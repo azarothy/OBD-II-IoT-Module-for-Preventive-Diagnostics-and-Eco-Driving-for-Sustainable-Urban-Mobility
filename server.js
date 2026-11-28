@@ -7,9 +7,15 @@ if (!process.env.API_KEY || !(process.env.PG_SENHA || process.env.DATABASE_URL))
   console.error("Configuracao ausente: copie .env.example para .env e preencha PG_SENHA e API_KEY.");
   process.exit(1);
 }
+if (process.env.NODE_ENV === "production" && !process.env.PAINEL_SENHA) {
+  console.error("Em producao defina PAINEL_SENHA (login do painel).");
+  process.exit(1);
+}
+process.on("unhandledRejection", e => console.error("Erro nao tratado:", (e && e.message) || e));
 
 const SENHA = process.env.PG_SENHA || "", BASE = `postgres://postgres:${encodeURIComponent(SENHA)}@localhost:5432/`;
-const pool = new Pool({ connectionString: process.env.DATABASE_URL || BASE + "obd2" });
+const pool = new Pool({ connectionString: process.env.DATABASE_URL || BASE + "obd2", max: 5, idleTimeoutMillis: 30000 });
+pool.on("error", e => console.error("pg (conexao ociosa):", e.message));   // evita queda quando o banco em nuvem suspende
 async function criarBanco() {   // cria o banco obd2 se ainda nao existir
   const c = new Pool({ connectionString: BASE + "postgres" });
   const r = await c.query("SELECT 1 FROM pg_database WHERE datname='obd2'");
@@ -18,9 +24,30 @@ async function criarBanco() {   // cria o banco obd2 se ainda nao existir
 }
 const KEY = process.env.API_KEY, DEV = "esp32-01";
 const app = express();
-app.use(cors()); app.use(express.json()); app.use(express.static(path.join(__dirname, "public")));
+app.set("trust proxy", 1);
+app.use(cors(process.env.CORS_ORIGIN ? { origin: process.env.CORS_ORIGIN.split(",") } : { origin: false }));   // mesmo dominio: sem CORS
+app.use(express.json({ limit: "20kb" }));
+
+// ---- Acesso ao painel: login basico (PAINEL_SENHA). O ESP32 usa a chave x-api-key, nao o login. ----
+const crypto = require("crypto");
+const PUBLICO = new Set(["/healthz", "/manifest.webmanifest", "/sw.js", "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png", "/apple-touch-icon.png", "/favicon.png"]);
+const h = v => crypto.createHash("sha256").update(String(v)).digest();
+const eq = (a, b) => crypto.timingSafeEqual(h(a), h(b));
+function autorizado(req) {
+  if (!process.env.PAINEL_SENHA) return true;
+  const a = req.headers.authorization || "";
+  if (!a.startsWith("Basic ")) return false;
+  const [u, ...p] = Buffer.from(a.slice(6), "base64").toString().split(":");
+  return eq(u, process.env.PAINEL_USUARIO || "painel") && eq(p.join(":"), process.env.PAINEL_SENHA);
+}
+app.use((q, r, n) => {
+  if (PUBLICO.has(q.path) || (q.method === "POST" && q.path === "/api/amostras") || autorizado(q)) return n();
+  r.set("WWW-Authenticate", 'Basic realm="Monitor OBD-II", charset="UTF-8"').sendStatus(401);
+});
+app.get("/healthz", (q, r) => pool.query("SELECT 1").then(() => r.json({ ok: true })).catch(() => r.status(503).json({ ok: false })));
+app.use(express.static(path.join(__dirname, "public"), { setHeaders: (res, f) => { if (/(sw\.js|index\.html)$/.test(f)) res.setHeader("Cache-Control", "no-cache"); } }));
 const srv = http.createServer(app);
-const wss = new WebSocketServer({ server: srv, path: "/ws" });
+const wss = new WebSocketServer({ server: srv, path: "/ws", verifyClient: i => autorizado(i.req) });
 const bc = m => { const s = JSON.stringify(m); wss.clients.forEach(c => c.readyState === 1 && c.send(s)); };
 const w = f => (q, r) => f(q, r).catch(e => { console.error(e.message); r.status(500).json({ erro: e.message }); });
 
@@ -142,12 +169,6 @@ app.post("/api/testes", w(async (q, r) => {
   const a = (await pool.query("SELECT *, extract(epoch from t)::int AS ts FROM amostras WHERE dispositivo=$1 ORDER BY t DESC LIMIT 1", [DEV])).rows[0];
   const t = await testar(cod, a);
   const x = (await pool.query("INSERT INTO testes(dispositivo,componente,status,detalhes,origem) VALUES($1,$2,$3,$4,$5) RETURNING *, extract(epoch from t)::int AS ts", [DEV, cod, t.status, t.detalhes, t.origem])).rows[0];
-  if (t.status === "atencao" || t.status === "anomalia") {
-    const nome = COMP.find(c => c[0] === cod)[1];
-    const al = await pool.query("INSERT INTO alertas(dispositivo,sensor,nivel,mensagem,origem) VALUES($1,$2,$3,$4,$5) RETURNING *, extract(epoch from t)::int AS ts",
-      [DEV, cod, t.status === "anomalia" ? "vermelho" : "amarelo", `Teste de ${nome}: ${t.status === "anomalia" ? "anomalia detectada" : "requer atenção"}.`, t.origem]);
-    bc({ tipo: "alerta", dados: al.rows[0] });
-  }
   if (x.status === "atencao" || x.status === "anomalia") {   // teste com problema vira alerta
     const nome = COMP.find(c => c[0] === cod)[1], nivel = x.status === "anomalia" ? "vermelho" : "amarelo";
     const msg = "Teste de " + nome + ": " + (x.status === "anomalia" ? "anomalia detectada." : "requer atenção.") + (x.origem === "simulado" ? " (simulado)" : "");
@@ -182,5 +203,5 @@ app.get("/api/status", w(async (q, r) => {
 
 wss.on("error", () => {});   // o erro de porta ocupada é tratado abaixo
 srv.on("error", e => { console.error(e.code === "EADDRINUSE" ? "Porta 3000 ocupada. Execute parar-obd2.bat e tente de novo." : e.message); process.exit(1); });
-criarBanco().then(migrar).then(() => srv.listen(3000, "0.0.0.0", () => console.log("API v2 rodando na porta 3000")))
+(process.env.DATABASE_URL ? Promise.resolve() : criarBanco()).then(migrar).then(() => srv.listen(process.env.PORT || 3000, "0.0.0.0", () => console.log("API v2 rodando na porta " + (process.env.PORT || 3000))))
   .catch(e => { console.error("Falha na migração:", e.message); process.exit(1); });

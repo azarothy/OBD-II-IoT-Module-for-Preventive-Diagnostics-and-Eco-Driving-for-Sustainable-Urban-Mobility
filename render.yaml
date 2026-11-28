@@ -1,0 +1,18 @@
+# Blueprint do Render: um unico servico (API + WebSocket + painel). O banco fica no Neon.
+services:
+  - type: web
+    name: obd2-monitor
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL      # connection string do Neon (preencha no painel do Render)
+        sync: false
+      - key: PAINEL_SENHA      # senha de acesso ao painel
+        sync: false
+      - key: API_KEY           # gerada pelo Render; copie o valor para o secrets.h do ESP32
+        generateValue: true
